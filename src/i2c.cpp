@@ -1,123 +1,48 @@
 #include "i2c.h"
+#include <util/delay.h>
 
-#define TWBR_VALUE(fscl)   (((F_CPU / (fscl)) - 16) / 2)
-#define CHECK_TIMEOUT      (4) // timeout in msec
-
-void init_i2c(uint32_t speed) {
-  // Set SDA and SCL as inputs with pullup (Arduino A4/A5 pins)
-  DDRC  &= ~((1 << PC4) | (1 << PC5));
-  PORTC |=   (1 << PC4) | (1 << PC5);
-  // Set TWPS[1:0] = "00" (Prescaler=1)
-  TWSR = 0x00;
-  // Set TWI Bit Rate Register
-  TWBR = TWBR_VALUE(speed);
-}
-
-uint8_t i2c_wait_for_data_complete() {
-  uint8_t timeout = CHECK_TIMEOUT;
-  // Wait until the TWINT bit in TWCR goes HIGH
-  while (!(TWCR & (1 << TWINT))) {
-    if (timeout == 0) {
-      return 1;  // timeout occurred
-    }
-    timeout--;
+// Wait for TWINT, give up after ~4 ms. 0 = ok
+static uint8_t i2c_wait(void) {
+  for (uint8_t t = 4; !(TWCR & (1 << TWINT)); t--) {
+    if (t == 0) return 1;
     _delay_ms(1);
-  }
-  return 0;  // ok
-}
-
-uint8_t i2c_send_start() {
-  // Enable TWI, clear TWINT bit and send START condition
-  TWCR = (1 << TWINT) | (1 << TWSTA) | (1 << TWEN);
-  // Wait for end of data transmission
-  if (i2c_wait_for_data_complete()) {
-    return 1;  // timeout
-  }
-  // Check if the start condition was successfully transmitted
-  if ((TWSR & TW_STATUS_MASK) != 0x08) {
-    return 1; // Return with start condition error
-  }
-  return 0; // ok
-}
-
-// Start I2C transmission
-uint8_t i2c_start_transmission(uint8_t addr) {
-  // Send I2C start condition
-  if (i2c_send_start()) {
-    return 1;  // return with start condition error
-  }
-  // Load the first byte (slave address + R/W bit) into data register
-  TWDR = addr;
-  // Start transmission of the first byte
-  TWCR = (1 << TWINT) | (1 << TWEN);
-  // Wait for end of data transmission
-  if (i2c_wait_for_data_complete()) {
-    return 2;  // Return with TWI data tranmission error
-  }
-  // Check if the device has acknowledged
-  if ( (addr & 1) == TW_WRITE ) {
-    if ((TWSR & TW_STATUS_MASK) != TW_MT_SLA_ACK) {
-      return 3; // Return with NACK error (No ACK received)
-    }
-  } else {
-    if ((TWSR & TW_STATUS_MASK) != TW_MR_SLA_ACK) {
-      return 4; // Return with NACK error (No ACK received)
-    }
-  }
-  return 0;  // ok
-}
-
-inline void i2c_send_stop(void) {
-  // Send I2C stop condition
-  TWCR = (1 << TWINT) | (1 << TWEN) | (1 << TWSTO);
-}
-
-void i2c_end_transmission(void) {
-  // Stop I2C transmission by sending stop condition
-  i2c_send_stop();
-}
-
-// Write a data byte and check the ACK bit
-uint8_t i2c_write(uint8_t data) {
-  // Load the data byte into data register
-  TWDR = data;
-  // Start I2C transmission of data
-  TWCR = (1 << TWINT) | (1 << TWEN);
-  // Wait for end of I2C data transmission
-  if (i2c_wait_for_data_complete()) {
-    return 1;  // Return with TWI data transmission error
-  }
-  if ((TWSR & TW_STATUS_MASK) != TW_MT_DATA_ACK) {
-    return 1;  // Return with NACK error (No ACK received)
   }
   return 0;
 }
 
-// Read a data byte from slave and send ACK or NACK
-uint8_t i2c_read(uint8_t *data, uint8_t ack) {
-  // TWEA = send ACK after receiving the byte
-  TWCR = (1 << TWINT) | (1 << TWEN) | (ack ? (1 << TWEA) : 0);
-  if (i2c_wait_for_data_complete()) {
-    return 1;  // Return with TWI data reception error
-  }
-  *data = TWDR;  // Save the received data byte
-  return 0; // ok
+void init_i2c(uint32_t speed) {
+  PORTC |= (1 << PC4) | (1 << PC5);  // pull-up SDA/SCL
+  TWSR = 0;                          // prescaler 1
+  TWBR = ((F_CPU / speed) - 16) / 2;
 }
 
-// Read a data byte from a specific register address
-uint8_t i2c_read_reg(uint8_t addr, uint8_t reg_addr) {
-  uint8_t data = 0;
-  // Send the start condition
-  i2c_send_start();
-  // Write the register address
-  i2c_write((addr << 1) | TW_WRITE); // TW_WRITE is 0.
-  i2c_write(reg_addr);
-  // Send the repeated start condition
-  i2c_send_start();
-  // Read one data byte from the slave device
-  i2c_write((addr << 1) | TW_READ); // TW_READ is 1.
-  i2c_read(&data, 0 /*no ack*/);
-  // Send the STOP condition
-  i2c_send_stop();
-  return data;
+// START + address byte. 0 = ok, 1 = start fail, 2 = timeout, 3 = NACK
+uint8_t i2c_start(uint8_t addr_rw) {
+  TWCR = (1 << TWINT) | (1 << TWSTA) | (1 << TWEN);
+  if (i2c_wait() || TW_STATUS != TW_START) return 1;
+
+  TWDR = addr_rw;
+  TWCR = (1 << TWINT) | (1 << TWEN);
+  if (i2c_wait()) return 2;
+
+  uint8_t ack = (addr_rw & 1) ? TW_MR_SLA_ACK : TW_MT_SLA_ACK;
+  return (TW_STATUS == ack) ? 0 : 3;
+}
+
+void i2c_stop(void) {
+  TWCR = (1 << TWINT) | (1 << TWEN) | (1 << TWSTO);
+}
+
+uint8_t i2c_write(uint8_t data) {
+  TWDR = data;
+  TWCR = (1 << TWINT) | (1 << TWEN);
+  if (i2c_wait()) return 1;
+  return (TW_STATUS == TW_MT_DATA_ACK) ? 0 : 1;
+}
+
+uint8_t i2c_read(uint8_t *data, uint8_t ack) {
+  TWCR = (1 << TWINT) | (1 << TWEN) | (ack ? (1 << TWEA) : 0);
+  if (i2c_wait()) return 1;
+  *data = TWDR;
+  return 0;
 }
