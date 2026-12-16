@@ -1,9 +1,9 @@
 #include "i2c.h"
 #include <util/delay.h>
 
-// Wait for TWINT, give up after ~4 ms. 0 = ok
+// Wait for TWINT, give up after ~1 ms. 0 = ok
 static uint8_t i2c_wait(void) {
-  for (uint8_t t = 4; !(TWCR & (1 << TWINT)); t--) {
+  for (uint8_t t = 1; !(TWCR & (1 << TWINT)); t--) {
     if (t == 0) return 1;
     _delay_ms(1);
   }
